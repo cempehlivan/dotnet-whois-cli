@@ -18,13 +18,6 @@ public sealed class RdapService
 {
     public const string BootstrapUrl = "https://data.iana.org/rdap/dns.json";
 
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNameCaseInsensitive = true,
-        ReadCommentHandling = JsonCommentHandling.Skip,
-        AllowTrailingCommas = true,
-    };
-
     private readonly HttpClient _http;
     private readonly FileCache _cache;
     private readonly TimeSpan _timeout;
@@ -83,7 +76,7 @@ public sealed class RdapService
         var json = await _cache.GetOrFetchAsync("rdap-dns.json", TimeSpan.FromDays(1),
             token => AppInfo.WithTimeout(_timeout, token, t => _http.GetStringAsync(BootstrapUrl, t)), ct).ConfigureAwait(false);
 
-        var bootstrap = JsonSerializer.Deserialize<IanaBootstrap>(json, JsonOptions);
+        var bootstrap = JsonSerializer.Deserialize(json, RdapJsonContext.Default.IanaBootstrap);
         var labels = domain.Split('.');
 
         // RFC 9224: use the longest matching label sequence ("com.tr" before "tr").
@@ -115,7 +108,7 @@ public sealed class RdapService
                 return (response.StatusCode, (RdapDomain?)null);
 
             await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-            var domain = await JsonSerializer.DeserializeAsync<RdapDomain>(stream, JsonOptions, token).ConfigureAwait(false);
+            var domain = await JsonSerializer.DeserializeAsync(stream, RdapJsonContext.Default.RdapDomain, token).ConfigureAwait(false);
             return (response.StatusCode, domain);
         });
 
@@ -226,6 +219,14 @@ internal static class Vcard
         }
         return null;
     }
+}
+
+/// <summary>Source-generated metadata so RDAP parsing works under Native AOT / trimming (no reflection).</summary>
+[JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true, ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true)]
+[JsonSerializable(typeof(IanaBootstrap))]
+[JsonSerializable(typeof(RdapDomain))]
+internal sealed partial class RdapJsonContext : JsonSerializerContext
+{
 }
 
 internal sealed class IanaBootstrap

@@ -44,3 +44,48 @@ jobs:
         with:
           name: nupkg
           path: artifacts/*.nupkg
+
+  # Catches code that breaks Native AOT (e.g. reflection) before it reaches a release.
+  aot:
+    name: Native AOT smoke test (${{ matrix.rid }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: linux-x64
+            os: ubuntu-22.04
+            bin: publish/DotnetWhoisCLI
+          - rid: win-x64
+            os: windows-latest
+            bin: publish/DotnetWhoisCLI.exe
+          - rid: osx-arm64
+            os: macos-latest
+            bin: publish/DotnetWhoisCLI
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install native toolchain prerequisites
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
+
+      # Any trim/AOT warning (ILxxxx) fails the job so regressions never reach a release.
+      - name: Publish
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet publish DotnetWhoisCLI/DotnetWhoisCLI.csproj --configuration Release --runtime ${{ matrix.rid }} --output publish -p:PublishAot=true 2>&1 | tee publish.log
+          if grep -E "warning IL[0-9]+" publish.log; then echo "::error::Native AOT / trim warnings found"; exit 1; fi
+
+      - name: Run
+        shell: bash
+        run: |
+          ${{ matrix.bin }} --version
+          ${{ matrix.bin }} --help > /dev/null
+          ${{ matrix.bin }} github.com --json --timeout 20 > report.json || echo "lookup exit code $? (network dependent, not fatal)"
+          head -c 400 report.json

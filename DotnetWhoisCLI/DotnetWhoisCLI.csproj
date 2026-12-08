@@ -26,6 +26,24 @@
 		<AssemblyVersion>3.0.0</AssemblyVersion>
 		<FileVersion>3.0.0</FileVersion>
 		<IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+		<!--
+		  Native AOT: standalone binaries are produced with
+		    dotnet publish -c Release -r <rid> -p:PublishAot=true
+		  (see .github/workflows/release.yml). PublishAot is not set here so that "dotnet pack" keeps producing
+		  the framework-dependent dotnet tool package. The analyzers below flag AOT/trim-unsafe code at build time.
+		-->
+		<EnableAotAnalyzer>true</EnableAotAnalyzer>
+		<EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+		<EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
+		<!--
+		  The app only uses invariant culture rules (IDN mapping is managed code), so ICU is not needed.
+		  This lets the standalone Linux binaries run on systems without libicu.
+		-->
+		<InvariantGlobalization>true</InvariantGlobalization>
+		<!-- Settings that only apply when publishing with PublishAot=true. -->
+		<OptimizationPreference>Size</OptimizationPreference>
+		<StackTraceSupport>false</StackTraceSupport>
+		<UseSystemResourceKeys>false</UseSystemResourceKeys>
 	</PropertyGroup>
 	<ItemGroup>
 		<PackageReference Include="Spectre.Console" Version="0.57.2" />

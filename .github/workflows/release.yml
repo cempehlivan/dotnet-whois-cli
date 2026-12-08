@@ -1,18 +1,27 @@
 name: Release
 
-# Push a tag such as "v3.0.0" to build, test and publish that version to NuGet.
+# Push a tag such as "v3.0.0" to:
+#   1. run the tests,
+#   2. build standalone Native AOT binaries (no .NET needed) for Windows, Linux and macOS,
+#   3. pack the dotnet tool,
+#   4. publish the tool to NuGet and create a GitHub release with the binaries attached.
 # Requires the repository secret NUGET_API_KEY.
 on:
   push:
     tags: ['v*.*.*']
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
 
 jobs:
-  publish:
+  test:
     runs-on: ubuntu-latest
-
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
 
@@ -27,12 +36,117 @@ jobs:
       - name: Test
         run: dotnet test --configuration Release
 
-      - name: Pack
+  binaries:
+    name: Native AOT (${{ matrix.rid }})
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - rid: win-x64
+            os: windows-latest
+            smoke: true
+          # Linux binaries link against the runner's glibc; building on 22.04 keeps them
+          # compatible with older distributions (glibc 2.35+).
+          - rid: linux-x64
+            os: ubuntu-22.04
+            smoke: true
+          - rid: linux-arm64
+            os: ubuntu-22.04-arm
+            smoke: true
+          - rid: osx-arm64
+            os: macos-latest
+            smoke: true
+          # Cross-compiled on the Apple silicon runner.
+          - rid: osx-x64
+            os: macos-latest
+            smoke: false
+
+    env:
+      VERSION: ${{ needs.test.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install native toolchain prerequisites
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
+
+      - name: Publish
+        shell: bash
+        run: >
+          dotnet publish DotnetWhoisCLI/DotnetWhoisCLI.csproj
+          --configuration Release
+          --runtime ${{ matrix.rid }}
+          --output publish
+          -p:PublishAot=true
+          -p:Version=$VERSION -p:AssemblyVersion=$VERSION -p:FileVersion=$VERSION
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [[ "${{ matrix.rid }}" == win-* ]]; then
+            cp publish/DotnetWhoisCLI.exe dist/whois.exe
+            (cd dist && 7z a -tzip "../whois-$VERSION-${{ matrix.rid }}.zip" whois.exe > /dev/null)
+          else
+            cp publish/DotnetWhoisCLI dist/whois
+            chmod +x dist/whois
+            tar -czf "whois-$VERSION-${{ matrix.rid }}.tar.gz" -C dist whois
+          fi
+          ls -la whois-*
+
+      - name: Smoke test
+        if: matrix.smoke
+        shell: bash
+        run: |
+          bin=dist/whois; [[ "${{ matrix.rid }}" == win-* ]] && bin=dist/whois.exe
+          test "$("$bin" --version | tr -d '\r')" = "$VERSION"
+          "$bin" --help > /dev/null
+          # Invalid input must exit with code 2 without touching the network.
+          set +e; "$bin" not-a-domain > /dev/null; code=$?; set -e
+          test "$code" = "2"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.rid }}
+          path: whois-*
+          if-no-files-found: error
+
+  release:
+    needs: [test, binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.test.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Pack dotnet tool
         run: >
           dotnet pack DotnetWhoisCLI/DotnetWhoisCLI.csproj --configuration Release --output artifacts
-          -p:Version=${{ steps.version.outputs.version }}
-          -p:AssemblyVersion=${{ steps.version.outputs.version }}
-          -p:FileVersion=${{ steps.version.outputs.version }}
+          -p:Version=$VERSION -p:AssemblyVersion=$VERSION -p:FileVersion=$VERSION
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binary-*
+          path: assets
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cp artifacts/*.nupkg assets/
+          cd assets && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
 
       - name: Push to NuGet
         run: dotnet nuget push "artifacts/*.nupkg" --api-key "${{ secrets.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json --skip-duplicate
@@ -40,4 +154,4 @@ jobs:
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" artifacts/*.nupkg --title "$GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" assets/* --title "$GITHUB_REF_NAME" --generate-notes
