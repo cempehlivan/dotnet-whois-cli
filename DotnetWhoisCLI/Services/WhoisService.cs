@@ -1,77 +1,157 @@
-﻿using System;
-using System.Collections.Generic;
+﻿using System.Net.Sockets;
 using System.Text;
-using System.Net.Sockets;
-using System.IO;
 using System.Text.RegularExpressions;
+using DotnetWhoisCLI.Core;
+using DotnetWhoisCLI.Models;
 
-namespace DotnetWhoisCLI.Services
+namespace DotnetWhoisCLI.Services;
+
+/// <summary>Sends a single query to a WHOIS server (port 43) and returns the response text.</summary>
+public interface IWhoisTransport
 {
-    internal class WhoisService
+    Task<string> QueryAsync(string server, string query, CancellationToken ct);
+}
+
+public sealed class TcpWhoisTransport : IWhoisTransport
+{
+    private const int MaxResponseBytes = 1024 * 1024;
+    private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, throwOnInvalidBytes: true);
+
+    public async Task<string> QueryAsync(string server, string query, CancellationToken ct)
     {
-        private readonly static string ianaWhoisURL = "whois.iana.org";
+        using var client = new TcpClient();
+        await client.ConnectAsync(server, 43, ct).ConfigureAwait(false);
+        await using var stream = client.GetStream();
 
-        private static string GetTldWhoisServer(string domain)
+        var request = Encoding.UTF8.GetBytes(query + "\r\n");
+        await stream.WriteAsync(request, ct).ConfigureAwait(false);
+
+        using var buffer = new MemoryStream();
+        var chunk = new byte[8192];
+        int read;
+        while ((read = await stream.ReadAsync(chunk, ct).ConfigureAwait(false)) > 0)
         {
-            string resp = GetWhoisInformation(ianaWhoisURL, domain);
-
-            string whoisServer = "";
-
-            if(!string.IsNullOrWhiteSpace(resp))
-            {
-                var reg = Regex.Match(resp, @"whois:\s+([a-zA-Z0-9._-]+)");
-
-                if (reg?.Success == true && reg.Groups?.Count > 1)
-                    whoisServer = reg.Groups[1].Value;
-            }
-
-            return whoisServer;
+            buffer.Write(chunk, 0, read);
+            if (buffer.Length > MaxResponseBytes)
+                break;
         }
 
-        private static string GetWhoisInformation(string whoisServer, string url)
-        {
-            StringBuilder stringBuilderResult = new StringBuilder();
-            TcpClient tcpClinetWhois = new TcpClient(whoisServer, 43);
-            NetworkStream networkStreamWhois = tcpClinetWhois.GetStream();
-            BufferedStream bufferedStreamWhois = new BufferedStream(networkStreamWhois);
-            StreamWriter streamWriter = new StreamWriter(bufferedStreamWhois);
+        return Decode(buffer.ToArray());
+    }
 
-            streamWriter.WriteLine(url);
-            streamWriter.Flush();
+    /// <summary>Most servers answer in UTF-8; some still use Latin-1.</summary>
+    internal static string Decode(byte[] bytes)
+    {
+        try { return StrictUtf8.GetString(bytes); }
+        catch (DecoderFallbackException) { return Encoding.Latin1.GetString(bytes); }
+    }
+}
 
-            StreamReader streamReaderReceive = new StreamReader(bufferedStreamWhois);
+/// <summary>
+/// Port-43 WHOIS client. Finds the TLD's WHOIS server via IANA, queries the registry and then follows the
+/// "Registrar WHOIS Server" referral for thin registries such as .com/.net.
+/// </summary>
+public sealed class WhoisService
+{
+    public const string IanaServer = "whois.iana.org";
 
-            while (!streamReaderReceive.EndOfStream)
-                stringBuilderResult.AppendLine(streamReaderReceive.ReadLine());
+    private static readonly Regex ReferRegex = new(@"^\s*(?:refer|whois):\s*(\S+)", RegexOptions.Multiline | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex RegistrarReferralRegex = new(@"^\s*(?:Registrar WHOIS Server|Whois Server|ReferralServer):\s*(\S+)", RegexOptions.Multiline | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-            tcpClinetWhois?.Close();
-            networkStreamWhois?.Dispose();
-            bufferedStreamWhois?.Dispose();
+    private readonly IWhoisTransport _transport;
+    private readonly FileCache _cache;
+    private readonly TimeSpan _timeout;
 
-            return stringBuilderResult.ToString();
-        }
+    public WhoisService(IWhoisTransport transport, FileCache cache, TimeSpan timeout)
+    {
+        _transport = transport;
+        _cache = cache;
+        _timeout = timeout;
+    }
 
-        public static string GetDomainWhoisInfo(string domain)
+    /// <summary>
+    /// Queries WHOIS for a registrable domain. Returns the registry response first and, when available, the registrar's.
+    /// Throws when not even the registry could be queried.
+    /// </summary>
+    public async Task<List<WhoisResponse>> LookupAsync(string domain, CancellationToken ct)
+    {
+        var tld = domain[(domain.LastIndexOf('.') + 1)..];
+        var registryServer = await GetTldServerAsync(tld, ct).ConfigureAwait(false)
+            ?? throw new InvalidOperationException($"No WHOIS server is published for .{tld}.");
+
+        var responses = new List<WhoisResponse>();
+        var registryQuery = FormatQuery(registryServer, domain);
+        var registryText = await QueryAsync(registryServer, registryQuery, ct).ConfigureAwait(false);
+        responses.Add(new WhoisResponse(registryServer, registryQuery, registryText));
+
+        var referral = ExtractRegistrarServer(registryText);
+        if (referral is not null && !string.Equals(referral, registryServer, StringComparison.OrdinalIgnoreCase)
+            && !WhoisParser.IsNotFound(registryText))
         {
             try
             {
-                string whoisServer = GetTldWhoisServer(domain);
-
-                if (!string.IsNullOrWhiteSpace(whoisServer))
-                {
-                    string resp = GetWhoisInformation(whoisServer, domain);
-
-                    return resp;
-                }
-                else
-                {
-                    return "Failed to query on whois server. Please try again later.";
-                }
+                var registrarQuery = FormatQuery(referral, domain);
+                var registrarText = await QueryAsync(referral, registrarQuery, ct).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(registrarText))
+                    responses.Add(new WhoisResponse(referral, registrarQuery, registrarText));
             }
-            catch
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
-                return "Failed to query on whois server. Please try again later.";
+                responses.Add(new WhoisResponse(referral, domain, $"(registrar WHOIS query failed: {AppInfo.Describe(ex)})"));
             }
         }
+
+        return responses;
+    }
+
+    private async Task<string?> GetTldServerAsync(string tld, CancellationToken ct)
+    {
+        var cached = await _cache.GetOrFetchAsync($"whois-server-{tld}", TimeSpan.FromDays(7), async token =>
+        {
+            var text = await QueryAsync(IanaServer, tld, token).ConfigureAwait(false);
+            var server = ExtractIanaServer(text);
+            // Cache "none" too, but as an explicit marker so an empty file is not mistaken for a failure.
+            return server ?? "-";
+        }, ct).ConfigureAwait(false);
+
+        return cached is "-" or "" ? null : cached.Trim();
+    }
+
+    private Task<string> QueryAsync(string server, string query, CancellationToken ct) =>
+        AppInfo.WithTimeout(_timeout, ct, token => _transport.QueryAsync(server, query, token));
+
+    /// <summary>Some registries need a special query syntax to return full, English, punycode-aware output.</summary>
+    internal static string FormatQuery(string server, string domain) => server.ToLowerInvariant() switch
+    {
+        "whois.denic.de" => $"-T dn,ace {domain}",
+        "whois.jprs.jp" => $"{domain}/e",
+        "whois.verisign-grs.com" or "whois.crsnic.net" => $"domain {domain}",
+        _ => domain,
+    };
+
+    internal static string? ExtractIanaServer(string ianaResponse)
+    {
+        var match = ReferRegex.Match(ianaResponse);
+        return match.Success ? CleanServer(match.Groups[1].Value) : null;
+    }
+
+    internal static string? ExtractRegistrarServer(string registryResponse)
+    {
+        foreach (Match match in RegistrarReferralRegex.Matches(registryResponse))
+        {
+            var server = CleanServer(match.Groups[1].Value);
+            if (server is not null)
+                return server;
+        }
+        return null;
+    }
+
+    private static string? CleanServer(string value)
+    {
+        var server = value.Trim();
+        var scheme = server.IndexOf("://", StringComparison.Ordinal);
+        if (scheme >= 0) server = server[(scheme + 3)..];
+        server = server.Split('/', ':')[0].Trim().TrimEnd('.').ToLowerInvariant();
+        return server.Contains('.') ? server : null;
     }
 }
