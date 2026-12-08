@@ -168,7 +168,12 @@ Push a tag such as `v3.1.0`. The `Release` workflow then:
 
 1. runs the tests,
 2. builds the Native AOT binaries for all platforms above and smoke-tests them,
-3. packs the dotnet tool and publishes it to NuGet (needs the `NUGET_API_KEY` repository secret),
+3. packs the dotnet tool and publishes it to NuGet with [Trusted Publishing](https://learn.microsoft.com/nuget/nuget-org/trusted-publishing) (no API key is stored in GitHub),
 4. creates a GitHub release with the binaries, the `.nupkg` and `SHA256SUMS.txt` attached.
 
 The version comes from the tag, so `Version` in the `.csproj` only matters for local builds.
+
+One-time setup for NuGet Trusted Publishing:
+
+1. On nuget.org, open your account → **Trusted Publishing** and add a GitHub Actions policy with owner `cempehlivan`, repository `dotnet-whois-cli` and workflow file `release.yml`.
+2. In the GitHub repository settings, add the secret `NUGET_USER` containing your nuget.org profile name (not your e-mail).
